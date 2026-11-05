@@ -493,12 +493,13 @@ def monthly_table(month_key):
 # TABS
 # ============================================================
 
-tab1, tab2, tab3, tab4 = st.tabs(
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
         "Standings",
         "Gameweek",
         "Manager of the Month",
         "Hall of Fame",
+        "Warrior Fc - Top 10 Tracker",
     ]
 )
 
@@ -824,6 +825,137 @@ with tab4:
             st.info("Current month standings are not available yet.")        
          
 
+
+
+# ============================================================
+# TAB 5 - WARRIOR FC TOP 10 TRACKER
+# ============================================================
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_entry_picks(entry_id, gw):
+    return get_json(f"{FPL_API}/entry/{int(entry_id)}/event/{int(gw)}/picks/")
+
+
+def safe_player_name(player):
+    return player.get("web_name") or player.get("second_name") or str(player.get("id"))
+
+
+with tab5:
+    st.subheader("Warrior Fc - Road to Top 10")
+    st.caption("League comparisons use public FPL data. Rival selections are available only after the relevant gameweek deadline.")
+    if standings_df.empty:
+        st.info("No league standings are available yet.")
+    else:
+        team_options = standings_df[["Entry ID", "Team", "Manager"]].dropna(subset=["Entry ID"]).copy()
+        team_options["Entry ID"] = team_options["Entry ID"].astype(int)
+        options = team_options["Entry ID"].tolist()
+        default_candidates = team_options[team_options["Team"].str.casefold() == "warrior fc"]
+        default_entry = int(default_candidates.iloc[0]["Entry ID"]) if not default_candidates.empty else options[0]
+        chosen_id = st.selectbox(
+            "Your FPL team", options,
+            index=options.index(default_entry),
+            format_func=lambda entry_id: next(
+                (f"{r['Team']} — {r['Manager']} (ID {entry_id})" for _, r in team_options.iterrows() if int(r["Entry ID"]) == entry_id),
+                str(entry_id),
+            ),
+            key="tracker_team",
+        )
+        user_row = standings_df[standings_df["Entry ID"] == chosen_id].iloc[0]
+        target_row = standings_df.iloc[min(9, len(standings_df) - 1)]
+        gap = max(0, int(target_row["Points"]) - int(user_row["Points"]))
+        a, b, c, d = st.columns(4)
+        a.metric("Your rank", int(user_row["Rank"]))
+        b.metric("Your points", int(user_row["Points"]))
+        c.metric("10th-place points" if len(standings_df) >= 10 else "Last available rank points", int(target_row["Points"]))
+        d.metric("Points behind target", gap)
+        st.caption("A points tie may not move you ahead because FPL uses tie-break rules. Rivals also keep scoring.")
+        st.markdown("#### Top 10 comparison")
+        rivals = standings_df.head(10).copy()
+        rivals["Points ahead of you"] = rivals["Points"] - int(user_row["Points"])
+        st.dataframe(rivals[["Rank", "Team", "Manager", "Points", "Points ahead of you"]], hide_index=True, use_container_width=True)
+
+        if latest_gw < 1:
+            st.info("Rival squad comparisons will appear after the first completed gameweek.")
+        else:
+            completed = sorted([int(e["id"]) for e in events if e.get("finished")], reverse=True)
+            gw_to_check = st.selectbox("Completed gameweek for squad comparison", completed, key="tracker_gw") if completed else latest_gw
+            st.caption(f"GW{gw_to_check} selections are historical snapshots, not necessarily the teams managers will field next week.")
+            player_info = {int(p["id"]): p for p in bootstrap.get("elements", [])}
+            compare_ids = list(dict.fromkeys([chosen_id] + rivals["Entry ID"].astype(int).tolist()))
+            picks_by_entry = {}
+            failures = []
+            with st.spinner("Loading manager squads and captain selections..."):
+                for entry_id in compare_ids:
+                    try:
+                        picks_by_entry[entry_id] = get_entry_picks(entry_id, gw_to_check)
+                    except Exception as exc:
+                        failures.append(entry_id)
+            if failures:
+                st.warning(f"Could not retrieve {len(failures)} manager squad(s). Ownership figures below use only successfully loaded rivals.")
+            own = picks_by_entry.get(chosen_id)
+            loaded_rivals = [(int(row["Entry ID"]), row["Team"]) for _, row in rivals.iterrows() if int(row["Entry ID"]) in picks_by_entry]
+            if not own:
+                st.info("Your squad could not be loaded. Try refreshing the app or select your correct FPL team.")
+            elif not loaded_rivals:
+                st.info("No rival squad data could be loaded.")
+            else:
+                my_ids = {int(p["element"]) for p in own.get("picks", [])}
+                ownership = {}
+                for rival_id, _ in loaded_rivals:
+                    for pick in picks_by_entry[rival_id].get("picks", []):
+                        pid = int(pick["element"])
+                        ownership[pid] = ownership.get(pid, 0) + 1
+                denominator = len(loaded_rivals)
+                ownership_rows = []
+                for pid, count in ownership.items():
+                    player = player_info.get(pid, {})
+                    ownership_rows.append({
+                        "Player": safe_player_name(player),
+                        "Top 10 owners": count,
+                        "Ownership %": round(100 * count / denominator, 1),
+                        "In your squad": "Yes" if pid in my_ids else "No",
+                    })
+                own_df = pd.DataFrame(ownership_rows).sort_values(["Top 10 owners", "Player"], ascending=[False, True])
+                st.markdown("#### Most-owned players among top 10")
+                st.dataframe(own_df.head(25), hide_index=True, use_container_width=True)
+                st.markdown("#### Potential differentials in your squad")
+                diff_rows = []
+                for pid in my_ids:
+                    player = player_info.get(pid, {})
+                    diff_rows.append({
+                        "Player": safe_player_name(player),
+                        "Top 10 owners": ownership.get(pid, 0),
+                        "Ownership %": round(100 * ownership.get(pid, 0) / denominator, 1),
+                    })
+                st.dataframe(pd.DataFrame(diff_rows).sort_values(["Top 10 owners", "Player"]), hide_index=True, use_container_width=True)
+                st.caption("Low ownership is not proof a player will score more. Check form, fixtures, minutes, injuries and price before transferring.")
+
+                st.markdown("#### Captains and chips")
+                captain_rows = []
+                for rival_id, team_name in loaded_rivals:
+                    snapshot = picks_by_entry[rival_id]
+                    captain = next((p for p in snapshot.get("picks", []) if p.get("is_captain")), None)
+                    vice = next((p for p in snapshot.get("picks", []) if p.get("is_vice_captain")), None)
+                    captain_rows.append({
+                        "Team": team_name,
+                        "Captain": safe_player_name(player_info.get(int(captain["element"]), {})) if captain else "Unknown",
+                        "Vice-captain": safe_player_name(player_info.get(int(vice["element"]), {})) if vice else "Unknown",
+                        "Chip used this GW": snapshot.get("active_chip") or "None",
+                    })
+                st.dataframe(pd.DataFrame(captain_rows), hide_index=True, use_container_width=True)
+                chip_rows = []
+                for rival_id, team_name in loaded_rivals:
+                    hist = histories.get(rival_id, [])
+                    # Chip history is a separate field in /entry/{id}/history/, not in 'current'.
+                    try:
+                        full_hist = get_manager_history(rival_id)
+                        chips = full_hist.get("chips", [])
+                        chip_rows.append({"Team": team_name, "Chips used": ", ".join(f"{x.get('name')} (GW{x.get('event')})" for x in chips) or "None recorded"})
+                    except Exception:
+                        chip_rows.append({"Team": team_name, "Chips used": "Unavailable"})
+                st.markdown("#### Rival chip history")
+                st.dataframe(pd.DataFrame(chip_rows), hide_index=True, use_container_width=True)
+                st.info("Transfer recommendations need current selling prices, bank balance, free transfers and injury/fixture checks. This tab does not claim that historical squad ownership predicts future points.")
 
 # ============================================================
 # FOOTER
