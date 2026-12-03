@@ -1,4 +1,6 @@
 import calendar
+from io import BytesIO
+from datetime import timedelta
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -955,6 +957,49 @@ with tab5:
                         chip_rows.append({"Team": team_name, "Chips used": "Unavailable"})
                 st.markdown("#### Rival chip history")
                 st.dataframe(pd.DataFrame(chip_rows), hide_index=True, use_container_width=True)
+                # Download a weekly snapshot without additional API calls.
+                st.divider()
+                st.subheader("Download Weekly FPL Analysis")
+                next_event = next((e for e in events if e.get("is_next")), {})
+                deadline = next_event.get("deadline_time")
+                deadline_ist = (datetime.fromisoformat(deadline.replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p IST") if deadline else "Unavailable")
+                teams = {t["id"]: t.get("short_name", "") for t in bootstrap.get("teams", [])}
+                positions = {t["id"]: t.get("singular_name_short", "") for t in bootstrap.get("element_types", [])}
+                squad_rows = []
+                for pick in own.get("picks", []):
+                    pid = int(pick["element"])
+                    player = player_info.get(pid, {})
+                    squad_rows.append({"Player ID": pid, "Player": safe_player_name(player), "Club": teams.get(player.get("team"), ""), "Position": positions.get(player.get("element_type"), ""), "Selection order": pick.get("position"), "Multiplier": pick.get("multiplier"), "Captain": pick.get("is_captain"), "Vice captain": pick.get("is_vice_captain"), "Current market price (£m)": player["now_cost"]/10 if player.get("now_cost") is not None else None, "Form": player.get("form"), "Total points": player.get("total_points"), "Minutes": player.get("minutes"), "Status": player.get("status"), "News": player.get("news"), "Rival owners": ownership.get(pid, 0)})
+                summary = pd.DataFrame([{"Team": user_row["Team"], "Entry ID": chosen_id, "Rank": int(user_row["Rank"]), "Points": int(user_row["Points"]), "Target rank": min(10, len(standings_df)), "Target points": int(target_row["Points"]), "Gap": gap, "Squad snapshot GW": gw_to_check, "Rivals loaded": denominator, "Next GW": next_event.get("id"), "Deadline IST": deadline_ist, "Exported UTC": datetime.now(timezone.utc).isoformat(), "Limitations": "Historical picks; market prices are not selling prices. Current bank, free transfers and unpublished picks are not verified."}])
+                all_players = pd.DataFrame([{"Player ID": pid, "Player": safe_player_name(p), "Club": teams.get(p.get("team"), ""), "Position": positions.get(p.get("element_type"), ""), "Market price (£m)": p["now_cost"]/10 if p.get("now_cost") is not None else None, "Form": p.get("form"), "Total points": p.get("total_points"), "Minutes": p.get("minutes"), "Status": p.get("status"), "News": p.get("news"), "Rival owners": ownership.get(pid, 0)} for pid,p in player_info.items()])
+                rival_squads = pd.DataFrame([{"Team": name, "Player ID": pick["element"], "Player": safe_player_name(player_info.get(int(pick["element"]), {})), "Selection order": pick.get("position"), "Multiplier": pick.get("multiplier"), "Captain": pick.get("is_captain")} for rid,name in loaded_rivals for pick in picks_by_entry[rid].get("picks", [])])
+                sheets = {"Summary": summary, "Top 10": rivals, "Your squad": pd.DataFrame(squad_rows), "Ownership": own_df, "Differentials": pd.DataFrame(diff_rows), "Captains": pd.DataFrame(captain_rows), "Chip history": pd.DataFrame(chip_rows), "Rival squads": rival_squads, "Player market": all_players}
+                try:
+                    fixtures = get_json(f"{FPL_API}/fixtures/") if st.checkbox("Include upcoming fixtures in report", value=False, key="export_fixtures") else []
+                    if fixtures:
+                        sheets["Upcoming fixtures"] = pd.DataFrame([{"GW": f.get("event"), "Home": teams.get(f.get("team_h")), "Away": teams.get(f.get("team_a")), "Kickoff UTC": f.get("kickoff_time"), "Home difficulty": f.get("team_h_difficulty"), "Away difficulty": f.get("team_a_difficulty")} for f in fixtures if not f.get("finished")])
+                except Exception:
+                    st.warning("Fixtures unavailable; other report data is still available.")
+                try:
+                    output = BytesIO()
+                    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+                        for sheet_name, frame in sheets.items():
+                            frame.to_excel(writer, sheet_name=sheet_name, index=False)
+                            ws = writer.sheets[sheet_name]
+                            ws.freeze_panes = "A2"
+                            ws.auto_filter.ref = ws.dimensions
+                            from openpyxl.styles import Font, PatternFill
+                            for cell in ws[1]:
+                                cell.font = Font(bold=True, color="FFFFFF")
+                                cell.fill = PatternFill("solid", fgColor="37003C")
+                            for column in ws.columns:
+                                ws.column_dimensions[column[0].column_letter].width = min(65, max(14, max(len(str(c.value or "")) for c in column)+2))
+                    st.download_button("Download Weekly FPL Analysis (Excel)", data=output.getvalue(), file_name=f"CFPL_Weekly_Analysis_GW{gw_to_check}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="weekly_excel_download")
+                except ImportError:
+                    st.warning("Excel export requires openpyxl. Add openpyxl>=3.1,<4 to requirements.txt.")
+                except Exception as exc:
+                    st.warning(f"Excel export unavailable: {exc}")
+
                 st.info("Transfer recommendations need current selling prices, bank balance, free transfers and injury/fixture checks. This tab does not claim that historical squad ownership predicts future points.")
 
 # ============================================================
